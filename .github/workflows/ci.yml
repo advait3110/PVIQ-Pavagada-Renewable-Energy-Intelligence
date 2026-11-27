@@ -14,25 +14,27 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
 
-      - name: Install frontend dependencies
-        run: npm install
-
-      - name: Debug frontend files
+      - name: Verify frontend source
         run: |
-          pwd
-          ls -la
-          ls -la src
-          find src -maxdepth 3 -type f
-          git ls-tree HEAD src
+          test -f src/App.tsx
+          test -f src/main.tsx
+          test -f src/energy/GenerationPage.tsx
+          find src -type f
 
-      - name: Run TypeScript typecheck
-        run: npm run typecheck
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript validation
+        run: npx tsc --noEmit --project tsconfig.json
 
       - name: Build frontend
         run: npm run build
@@ -49,7 +51,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install backend dependencies
+      - name: Install dependencies
         run: pip install -r backend/requirements.txt
 
       - name: Run backend tests
