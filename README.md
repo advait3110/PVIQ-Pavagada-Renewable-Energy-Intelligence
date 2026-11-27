@@ -148,3 +148,8 @@ npm run build
 The free TailAdmin template license file is retained in `LICENSE.md`. Review it before commercial redistribution.
 "# PVIQ-Pavagada-Renewable-Energy-Intelligence" 
 "# PVIQ-Pavagada-Renewable-Energy-Intelligence" 
+
+<img width="1918" height="880" alt="image" src="https://github.com/user-attachments/assets/6f12aae7-d687-489a-8224-0286be22f9cb" />
+
+<img width="1918" height="898" alt="image" src="https://github.com/user-attachments/assets/bc2e044f-20a6-435b-a7b7-541ea7720125" />
+
