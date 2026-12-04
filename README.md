@@ -1,4 +1,4 @@
-# PVIQ — Pavagada Renewable Energy Intelligence & Monitoring
+# PVIQ — Pavagada Renewable Energy Intelligence & Monitoring(In-Progress)
 
 A real-data renewable-energy intelligence dashboard for the Pavagada Solar Park case study (Tumakuru district, Karnataka, India). This project uses the TailAdmin React Free template as its UI foundation and replaces its demo dashboard with location-specific API integrations.
 
