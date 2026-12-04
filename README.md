@@ -153,3 +153,6 @@ The free TailAdmin template license file is retained in `LICENSE.md`. Review it 
 
 <img width="1918" height="898" alt="image" src="https://github.com/user-attachments/assets/bc2e044f-20a6-435b-a7b7-541ea7720125" />
 
+## Author
+
+Advait Hegde
