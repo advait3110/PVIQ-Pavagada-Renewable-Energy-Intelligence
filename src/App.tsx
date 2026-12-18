@@ -8,7 +8,7 @@ import {
 import GenerationPage from './energy/GenerationPage';
 
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/$/, '');
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 const SITE = { name: 'Pavagada Solar Park', region: 'Tumakuru district, Karnataka, India', lat: 14.10, lon: 77.26, capacity: 2050 };
 
 type Weather = any;
@@ -16,12 +16,14 @@ type History = any;
 type PVGIS = any;
 
 
-type PageId = 'overview' | 'generation' | 'weather' | 'solar' | 'model' | 'alerts' | 'sources';
+type PageId = 'overview' | 'generation' | 'weather' | 'solar' | 'solarEstimate' | 'forecastAccuracy' | 'model' | 'alerts' | 'sources';
 const nav = [
   { id: 'overview' as PageId, label: 'Plant Overview', icon: FiHome, group: 'MONITOR' },
   { id: 'generation' as PageId, label: 'Actual Generation', icon: FiBarChart2, group: 'MONITOR' },
   { id: 'weather' as PageId, label: 'Weather & Environment', icon: FiCloud, group: 'MONITOR' },
   { id: 'solar' as PageId, label: 'Solar Intelligence', icon: FiSun, group: 'ANALYTICS' },
+  { id: 'solarEstimate' as PageId, label: 'Solar Generation Estimation', icon: FiZap, group: 'ANALYTICS' },
+  { id: 'forecastAccuracy' as PageId, label: 'Forecast Accuracy', icon: FiActivity, group: 'ANALYTICS' },
   { id: 'model' as PageId, label: 'PV Generation Model', icon: FiBarChart2, group: 'ANALYTICS' },
   { id: 'alerts' as PageId, label: 'Alerts & Insights', icon: FiAlertTriangle, group: 'OPERATIONS' },
   { id: 'sources' as PageId, label: 'Data Sources', icon: FiDatabase, group: 'SYSTEM' },
@@ -104,6 +106,14 @@ export default function App() {
   const [theme, setTheme] = useState<'dark'|'light'>(() => (localStorage.getItem('pavagada-theme') as 'dark'|'light') || 'dark');
   const [weather, setWeather] = useState<Weather | null>(null);
   const [history, setHistory] = useState<History | null>(null);
+  const [solarEstimate, setSolarEstimate] = useState<any>(null);
+  const [solarEstimateBusy, setSolarEstimateBusy] = useState(false);
+  const [solarEstimateError, setSolarEstimateError] = useState<string | null>(null);
+  const [solarEstimateSettings, setSolarEstimateSettings] = useState({ capacity: 2050, performanceRatio: 0.90, temperatureCoefficient: -0.004, noct: 45 });
+  const [accuracyDays, setAccuracyDays] = useState(30);
+  const [accuracyData, setAccuracyData] = useState<any>(null);
+  const [accuracyBusy, setAccuracyBusy] = useState(false);
+  const [accuracyError, setAccuracyError] = useState<string | null>(null);
   const [pvgis, setPvgis] = useState<PVGIS | null>(null);
   const [sources, setSources] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -141,6 +151,46 @@ export default function App() {
 
   useEffect(() => { fetchWeather(); }, [fetchWeather]);
   useEffect(() => { const timer = window.setInterval(() => fetchWeather(true), 15 * 60 * 1000); return () => window.clearInterval(timer); }, [fetchWeather]);
+
+  const fetchSolarEstimate = useCallback(async (settings = solarEstimateSettings) => {
+    setSolarEstimateBusy(true);
+    setSolarEstimateError(null);
+    const qs = new URLSearchParams({
+      system_capacity_mw: String(settings.capacity),
+      performance_ratio: String(settings.performanceRatio),
+      temperature_coefficient: String(settings.temperatureCoefficient),
+      noct_c: String(settings.noct),
+    });
+    try {
+      const result = await api(`/api/solar-generation-estimate?${qs.toString()}`);
+      setSolarEstimate(result);
+    } catch (e: any) {
+      setSolarEstimateError(e?.message || 'Solar generation estimate unavailable');
+    } finally {
+      setSolarEstimateBusy(false);
+    }
+  }, [solarEstimateSettings]);
+
+  useEffect(() => {
+    if (page === 'solarEstimate') fetchSolarEstimate();
+  }, [page]);
+
+  const fetchForecastAccuracy = useCallback(async () => {
+    setAccuracyBusy(true);
+    setAccuracyError(null);
+    try {
+      const result = await api(`/api/forecast-accuracy?days=${accuracyDays}`);
+      setAccuracyData(result);
+    } catch (e: any) {
+      setAccuracyError(e?.message || 'Forecast accuracy evaluation unavailable');
+    } finally {
+      setAccuracyBusy(false);
+    }
+  }, [accuracyDays]);
+
+  useEffect(() => {
+    if (page === 'forecastAccuracy') fetchForecastAccuracy();
+  }, [page, fetchForecastAccuracy]);
 
   const fetchPVModel = useCallback(async (settings = modelSettings) => {
     setModelBusy(true); setModelError(null);
@@ -187,6 +237,34 @@ export default function App() {
   }, [hourly, current.time]);
   const historyRadiation = safeArray(histDaily.time).map((_: string, i: number) => Number(histDaily.shortwave_radiation_sum?.[i] ?? 0));
   const historyLabels = safeArray(histDaily.time).map((d: string) => fmtDate(d));
+  const historicalHourly = useMemo(() => {
+    const h = history?.hourly || {};
+    const times = safeArray(h.time);
+    const makeSeries = (field: string, digits = 0) => {
+      const values = safeArray(h[field]);
+      const points = times.flatMap((time: string, index: number) => {
+        const raw = values[index];
+        if (raw === null || raw === undefined || !Number.isFinite(Number(raw))) return [];
+        return [{ time, value: Number(raw) }];
+      });
+      return {
+        labels: points.map(point => {
+          const date = new Date(point.time);
+          return Number.isNaN(date.getTime())
+            ? String(point.time).slice(5, 16)
+            : date.toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit' });
+        }),
+        values: points.map(point => Number(point.value.toFixed(digits))),
+      };
+    };
+    return {
+      temperature: makeSeries('temperature_2m', 1),
+      humidity: makeSeries('relative_humidity_2m', 0),
+      wind: makeSeries('wind_speed_10m', 1),
+      precipitation: makeSeries('precipitation', 2),
+      cloud: makeSeries('cloud_cover', 0),
+    };
+  }, [history]);
   const alerts = useMemo(() => {
     const list: { level: string, title: string, detail: string }[] = [];
     if (!weather) list.push({ level: 'warning', title: 'Weather data unavailable', detail: weatherError || 'Open-Meteo has not returned data.' });
@@ -273,13 +351,108 @@ export default function App() {
         </>}
 
         {page==='generation' && <GenerationPage siteName={SITE.name} />}
+        {page==='forecastAccuracy' && <>
+          <div className="source-intro">
+            <div className="source-intro-icon"><FiActivity/></div>
+            <div>
+              <b>Forecast Accuracy Analytics</b>
+              <p>Archived Open-Meteo forecasts compared with later Open-Meteo historical reanalysis at matching hourly timestamps. This is not ground-station verification.</p>
+            </div>
+          </div>
+          <div className="panel" style={{ marginBottom: 18 }}>
+            <div className="panel-head">
+              <div><h3>Evaluation window</h3><p>Only completed valid dates with matching reanalysis timestamps are evaluated.</p></div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <select className="range-select" value={accuracyDays} onChange={(e:any)=>setAccuracyDays(Number(e.target.value))}>
+                  <option value={7}>Last 7 days</option><option value={14}>Last 14 days</option><option value={30}>Last 30 days</option>
+                </select>
+                <button className="button secondary" onClick={fetchForecastAccuracy} disabled={accuracyBusy}>
+                  <FiRefreshCw className={accuracyBusy?'spin':''}/>{accuracyBusy?'Evaluating…':'Refresh'}
+                </button>
+              </div>
+            </div>
+          </div>
+          {accuracyError && <div className="inline-error"><FiAlertTriangle/>{accuracyError}</div>}
+          {accuracyBusy && !accuracyData ? <Skeleton height={260}/> : accuracyData && <>
+            <div className="stats-grid compact-grid">
+              <Stat title="Archived forecast records" value={num(accuracyData.records)} unit="" note="Within selected issue window" icon={FiDatabase} tone="blue"/>
+              <Stat title="Matched timestamps" value={num(accuracyData.matched_timestamps)} unit="" note="Completed valid times matched" icon={FiCheck} tone="green"/>
+              <Stat title="Compared forecast values" value={num(accuracyData.matched_forecast_values)} unit="" note="Across available variables" icon={FiActivity} tone="violet"/>
+              <Stat title="Evaluation window" value={`${accuracyData.days || accuracyDays}`} unit="days" note="Issue-time lookback" icon={FiGlobe} tone="cyan"/>
+            </div>
+            <PrecipitationDiagnostic metric={accuracyData.metrics?.find((m: any) => m.variable === 'precipitation')} />
+            {accuracyData.metrics?.length ? <>
+              <div className="content-grid">
+                <Card title="Mean absolute error (MAE)" subtitle="Average absolute difference · lower is better">
+                  <div className="metric-list">{accuracyData.metrics.map((m:any)=><Metric key={m.variable} label={`${m.label} (${m.unit})`} value={m.mae===null?'—':`${num(m.mae,2)} ${m.unit}`}/>)}</div>
+                </Card>
+                <Card title="Root mean square error (RMSE)" subtitle="Penalizes larger forecast differences · lower is better">
+                  <div className="metric-list">{accuracyData.metrics.map((m:any)=><Metric key={m.variable} label={`${m.label} (${m.unit})`} value={m.rmse===null?'—':`${num(m.rmse,2)} ${m.unit}`}/>)}</div>
+                </Card>
+                <Card title="Mean forecast bias" subtitle="Forecast minus reanalysis · positive means overprediction">
+                  <div className="metric-list">{accuracyData.metrics.map((m:any)=><Metric key={m.variable} label={`${m.label} (${m.unit})`} value={m.bias===null?'—':`${num(m.bias,2)} ${m.unit}`}/>)}</div>
+                </Card>
+              </div>
+              <div className="panel" style={{ marginTop: 18 }}>
+                <div className="panel-head"><div><h3>Error by forecast lead time</h3><p>MAE grouped by time between forecast issue and valid timestamp.</p></div></div>
+                <div className="table-wrap"><table className="data-table"><thead><tr><th>Lead time</th><th>Variable</th><th>Samples</th><th>MAE</th><th>RMSE</th><th>Bias</th></tr></thead><tbody>{accuracyData.by_lead?.map((m:any)=><tr key={`${m.lead_bucket}-${m.variable}`}><td>{m.lead_bucket}</td><td>{m.label}</td><td>{num(m.samples)}</td><td>{m.mae===null?'—':num(m.mae,2)+' '+m.unit}</td><td>{m.rmse===null?'—':num(m.rmse,2)+' '+m.unit}</td><td>{m.bias===null?'—':num(m.bias,2)+' '+m.unit}</td></tr>)}</tbody></table></div>
+              </div>
+            </> : <div className="chart-empty"><FiActivity/><span>{accuracyData.message || 'No matched forecast and reanalysis values are available yet. Let forecasts mature through completed dates, then refresh.'}</span></div>}
+            <div className="source-footer-note" style={{ marginTop: 16 }}><FiAlertTriangle/><span>{accuracyData.verification_note || 'Metrics compare forecast model output with reanalysis, not ground-station observations.'}</span></div>
+          </>}
+        </>}
+
         {page==='weather' && <>
           <div className="stats-grid compact-grid"><Stat title="Temperature" value={num(current.temperature_2m,1)} unit="°C" note={weatherCodeLabel(current.weather_code)} icon={FiThermometer} tone="blue"/><Stat title="Humidity" value={num(current.relative_humidity_2m)} unit="%" note="Relative humidity" icon={FiDroplet} tone="cyan"/><Stat title="Wind" value={num(current.wind_speed_10m,1)} unit="km/h" note="10 m above ground" icon={FiWind} tone="green"/><Stat title="Precipitation" value={num(current.precipitation,1)} unit="mm" note="Current interval" icon={FiCloud} tone="violet"/></div>
           <div className="content-grid"><Card title="Temperature forecast" subtitle="Hourly temperature · next 24 hours"><LineChart values={next24Temperature.values} labels={next24Temperature.labels} color="#3f8cff" unit="°C"/></Card><Card title="Wind forecast" subtitle="Hourly wind speed · next 24 hours"><LineChart values={next24Wind.values} labels={next24Wind.labels} color="#18c8a4" unit=" km/h"/></Card><Card title="7-day daily outlook" subtitle="Forecast temperatures and weather"><div className="forecast-list expanded">{safeArray(daily.time).map((d:string,i:number)=><div className="forecast-row" key={d}><span className="forecast-day">{fmtDate(d)}</span><span className="forecast-icon">{Number(daily.weather_code?.[i])===0?<FiSun/>:<FiCloud/>}</span><span className="forecast-desc">{weatherCodeLabel(daily.weather_code?.[i])}</span><span className="forecast-temp"><b>{num(daily.temperature_2m_max?.[i])}°</b><span>{num(daily.temperature_2m_min?.[i])}°</span></span></div>)}</div></Card><Card title="Environmental data" subtitle="Latest API values"><div className="metric-list"><Metric label="Cloud cover" value={`${num(current.cloud_cover)}%`}/><Metric label="Wind direction" value={`${num(current.wind_direction_10m)}°`}/><Metric label="Shortwave radiation" value={`${num(current.shortwave_radiation)} W/m²`}/><Metric label="Direct radiation" value={`${num(latestDirectRadiation)} W/m²`}/><Metric label="Diffuse radiation" value={`${num(latestDiffuseRadiation)} W/m²`}/><Metric label="Apparent temperature" value={`${num(current.apparent_temperature,1)}°C`}/></div></Card></div>
+          <div className="panel" style={{ marginTop: 18 }}>
+            <div className="panel-head">
+              <div><h3>Historical weather analytics</h3><p>Hourly archive/reanalysis values returned by the configured history API; not live plant telemetry.</p></div>
+              <label className="range-label" style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', fontSize: '14px' }}>History window <select className="range-select" style={{ minWidth: '116px', minHeight: '42px', padding: '8px 12px', fontSize: '15px' }} value={historyDays} onChange={(e: any) => setHistoryDays(Number(e.target.value))}><option value={7}>7 days</option><option value={14}>14 days</option><option value={30}>30 days</option></select></label>
+            </div>
+            {historyError ? <div className="chart-empty"><FiAlertTriangle/><span>{historyError}</span></div> : !history?.hourly?.time?.length ? <div className="chart-empty"><FiActivity/><span>{loading ? 'Loading historical weather…' : 'No hourly historical weather returned for this window.'}</span></div> : <>
+              <div className="content-grid">
+                <Card title="Historical temperature" subtitle="Hourly air temperature · °C"><LineChart values={historicalHourly.temperature.values} labels={historicalHourly.temperature.labels} color="#3f8cff" unit="°C" emptyLabel="No temperature values returned"/></Card>
+                <Card title="Historical humidity" subtitle="Hourly relative humidity · %"><LineChart values={historicalHourly.humidity.values} labels={historicalHourly.humidity.labels} color="#18c8a4" unit="%" emptyLabel="No humidity values returned"/></Card>
+                <Card title="Historical wind speed" subtitle="Hourly wind speed at 10 m · km/h"><LineChart values={historicalHourly.wind.values} labels={historicalHourly.wind.labels} color="#a78bfa" unit=" km/h" emptyLabel="No wind values returned"/></Card>
+                <Card title="Historical precipitation" subtitle="Hourly precipitation · mm"><BarChart values={historicalHourly.precipitation.values} labels={historicalHourly.precipitation.labels} color="#3f8cff" height={200}/></Card>
+                <Card title="Historical cloud cover" subtitle="Hourly cloud cover · %"><LineChart values={historicalHourly.cloud.values} labels={historicalHourly.cloud.labels} color="#94a3b8" unit="%" emptyLabel="No cloud-cover values returned"/></Card>
+              </div>
+              <div className="chart-footer"><span>Source: configured historical weather API</span><span>{history.hourly.time.length} returned hourly timestamps</span></div>
+            </>}
+          </div>
         </>}
         {page==='solar' && <>
           <div className="stats-grid compact-grid"><Stat title="GHI · shortwave" value={num(current.shortwave_radiation)} unit="W/m²" note="Global horizontal indicator" icon={FiSun} tone="amber"/><Stat title="Direct irradiance" value={num(latestDirectRadiation)} unit="W/m²" note="Latest hourly value" icon={FiSun} tone="orange"/><Stat title="Diffuse irradiance" value={num(latestDiffuseRadiation)} unit="W/m²" note="Latest hourly value" icon={FiCloud} tone="blue"/><Stat title="DNI" value={num(latestDNI)} unit="W/m²" note="Direct normal irradiance" icon={FiActivity} tone="violet"/></div>
           <div className="content-grid"><Card title="Solar radiation · hourly" subtitle="Shortwave, direct and diffuse radiation"><LineChart values={pvDayHourly.values} labels={pvDayHourly.labels} color="#f3a735" unit=" W/m²"/></Card><Card title="Daily solar radiation" subtitle="Historical shortwave radiation sum"><BarChart values={historyRadiation} labels={historyLabels} color="#f3a735" height={210}/><div className="chart-footer"><span>Open-Meteo archive · location-based</span><label className="range-label">Window <select className="range-select" value={historyDays} onChange={(e:any)=>setHistoryDays(Number(e.target.value))}><option value={7}>7 days</option><option value={14}>14 days</option><option value={30}>30 days</option></select></label></div></Card><Card title="Radiation component definitions" subtitle="What each variable means"><div className="definitions"><Definition title="Shortwave / GHI" desc="Incoming global solar radiation on a horizontal surface, combining direct and diffuse components."/><Definition title="Direct radiation" desc="Solar radiation received directly from the solar disk at the surface."/><Definition title="Diffuse radiation" desc="Radiation scattered by the atmosphere and clouds."/><Definition title="DNI" desc="Direct solar irradiance on a surface perpendicular to the sun's rays."/></div></Card><Card title="Solar data context" subtitle="Source and interpretation"><div className="note-card"><b>Weather-derived solar resource</b><p>These values describe location-based environmental solar conditions. They are not measurements from Pavagada plant sensors, inverters, or SCADA.</p><p>Radiation values are shown with provider timestamp, timezone, and units where available.</p></div></Card></div>
+        </>}
+        {page==='solarEstimate' && <>
+          <div className="model-banner"><div className="model-banner-icon"><FiZap/></div><div><b>Weather-driven solar generation estimate</b><p>Uses the latest Open-Meteo hourly forecast for Pavagada and a transparent simplified PV performance model. This is an estimate, not actual plant output or a SCADA forecast.</p></div><span className="simulation-badge">ESTIMATE</span></div>
+          <div className="model-config panel">
+            <div className="panel-head"><div><h3>Estimation assumptions</h3><p>Change the park/system reference and model parameters, then recalculate.</p></div></div>
+            <div className="model-controls">
+              <label>System capacity (MW)<input type="number" min="1" max="100000" step="1" value={solarEstimateSettings.capacity} onChange={(e:any)=>setSolarEstimateSettings(s=>({...s,capacity:Math.max(1,Number(e.target.value)||1)}))}/></label>
+              <label>Performance ratio<input type="number" min="0.5" max="1" step="0.01" value={solarEstimateSettings.performanceRatio} onChange={(e:any)=>setSolarEstimateSettings(s=>({...s,performanceRatio:Math.min(1,Math.max(0.5,Number(e.target.value)||0.5))}))}/></label>
+              <label>Temperature coefficient (/°C)<input type="number" min="-0.01" max="0" step="0.0005" value={solarEstimateSettings.temperatureCoefficient} onChange={(e:any)=>setSolarEstimateSettings(s=>({...s,temperatureCoefficient:Math.min(0,Math.max(-0.01,Number(e.target.value)||0))}))}/></label>
+              <label>NOCT (°C)<input type="number" min="30" max="60" step="1" value={solarEstimateSettings.noct} onChange={(e:any)=>setSolarEstimateSettings(s=>({...s,noct:Math.min(60,Math.max(30,Number(e.target.value)||30))}))}/></label>
+              <button className="button primary model-run" onClick={()=>fetchSolarEstimate(solarEstimateSettings)} disabled={solarEstimateBusy}><FiRefreshCw className={solarEstimateBusy?'spin':''}/>{solarEstimateBusy?'Calculating…':'Calculate estimate'}</button>
+            </div>
+            {solarEstimateError&&<div className="inline-error"><FiAlertTriangle/>{solarEstimateError}</div>}
+          </div>
+          {solarEstimateBusy&&!solarEstimate ? <Skeleton height={260}/> : solarEstimate ? <>
+            <div className="stats-grid compact-grid">
+              <Stat title="Forecast energy · 7 days" value={num(solarEstimate.totals?.forecast_energy_mwh,1)} unit="MWh" note="Sum of hourly modeled energy" icon={FiZap} tone="green"/>
+              <Stat title="Peak estimated output" value={num(solarEstimate.totals?.peak_power_mw,1)} unit="MW" note="Highest hourly modeled power" icon={FiActivity} tone="blue"/>
+              <Stat title="System capacity" value={num(solarEstimate.system?.capacity_mw,0)} unit="MW" note="Configured capacity reference" icon={FiDatabase} tone="violet"/>
+              <Stat title="Forecast intervals" value={num(solarEstimate.totals?.forecast_hours)} unit="hours" note="Returned hourly forecast values" icon={FiGlobe} tone="cyan"/>
+            </div>
+            <div className="content-grid">
+              <Card title="Hourly estimated PV output" subtitle="Estimated power · MW · next forecast horizon" className="span-2"><LineChart values={safeArray(solarEstimate.hourly).map((r:any)=>Number(r.estimated_power_mw||0))} labels={safeArray(solarEstimate.hourly).map((r:any)=>String(r.time||'').slice(5,16).replace('T',' '))} color="#16c98b" unit=" MW" height={250}/><div className="chart-footer"><span>Open-Meteo forecast + simplified PV model</span><span>Retrieved {fmtTime(solarEstimate.retrieved_at)}</span></div></Card>
+              <Card title="Daily estimated energy" subtitle="Modeled energy by forecast day · MWh"><BarChart values={safeArray(solarEstimate.daily).map((r:any)=>Number(r.estimated_energy_mwh||0))} labels={safeArray(solarEstimate.daily).map((r:any)=>String(r.date||'').slice(5))} color="#f3a735" height={250}/></Card>
+              <Card title="Daily estimate details" subtitle="Forecast-derived output by day"><div className="metric-list">{safeArray(solarEstimate.daily).map((r:any)=><Metric key={r.date} label={fmtDate(r.date)} value={`${num(r.estimated_energy_mwh,1)} MWh · peak ${num(r.peak_power_mw,1)} MW`}/>)}</div></Card>
+            </div>
+            <Card title="Model method & limitations" subtitle="Interpretation and assumptions"><div className="definitions"><Definition title="Irradiance input" desc="Open-Meteo shortwave_radiation is treated as global horizontal irradiance (GHI), in W/m²."/><Definition title="Power estimate" desc="Capacity × (GHI / 1,000) × performance ratio × temperature correction; output is capped at the configured nameplate capacity."/><Definition title="Temperature correction" desc="A simplified NOCT cell-temperature estimate and linear module temperature coefficient are applied."/><Definition title="Hourly energy" desc="Each estimated hourly MW value is treated as the average power over one hour, producing the same numeric value in MWh for that interval."/><Definition title="Important limitation" desc="This is a screening-level weather-driven estimate. It does not model plant-specific orientation, tracker behavior, clipping, soiling, outages, degradation, curtailment, inverter efficiency maps or actual SCADA readings."/></div><div className="source-footer-note" style={{marginTop:14}}><FiAlertTriangle/><span>{solarEstimate.data_label || 'Modeled estimate only; not actual generation.'} · Source: {solarEstimate.source || 'Open-Meteo Forecast API'}.</span></div></Card>
+          </> : <div className="chart-empty"><FiActivity/><span>{solarEstimateError || 'Waiting for forecast data.'}</span></div>}
         </>}
         {page==='model' && <>
           <div className="model-banner"><div className="model-banner-icon"><FiActivity/></div><div><b>PVGIS photovoltaic generation model</b><p>Hourly modeled output using PVGIS historical meteorological data at Pavagada. Model results are estimates, not actual park generation or live telemetry.</p></div><span className="simulation-badge">SIMULATION</span></div>
@@ -294,6 +467,43 @@ export default function App() {
   </div>;
 }
 
+
+
+function PrecipitationDiagnostic({ metric }: { metric?: any }) {
+  if (!metric) return null;
+
+  const samples = Number(metric.samples ?? 0);
+  const mae = metric.mae;
+  const rmse = metric.rmse;
+  const bias = metric.bias;
+  const zeroError = samples > 0 && mae === 0 && rmse === 0 && bias === 0;
+
+  return <section className="panel" style={{ marginTop: 18, marginBottom: 18 }}>
+    <div className="panel-head">
+      <div>
+        <h3>Precipitation data-quality diagnostic</h3>
+        <p>Forecast precipitation compared with later historical reanalysis at matched timestamps.</p>
+      </div>
+      <span className={`status-pill ${zeroError ? 'warn' : 'ok'}`}>
+        {zeroError ? 'Dry-period limitation' : 'Evaluation available'}
+      </span>
+    </div>
+    <div className="stats-grid compact-grid">
+      <Stat title="Matched precipitation samples" value={num(samples)} unit="" note="Paired forecast and reanalysis values" icon={FiDroplet} tone="blue" />
+      <Stat title="Mean absolute error" value={mae === null || mae === undefined ? '—' : num(mae, 3)} unit="mm" note="Precipitation forecast error" icon={FiActivity} tone="cyan" />
+      <Stat title="Root mean square error" value={rmse === null || rmse === undefined ? '—' : num(rmse, 3)} unit="mm" note="Penalizes larger errors" icon={FiBarChart2} tone="violet" />
+      <Stat title="Mean forecast bias" value={bias === null || bias === undefined ? '—' : num(bias, 3)} unit="mm" note="Forecast minus reanalysis" icon={FiCloud} tone="amber" />
+    </div>
+    <div className="source-footer-note" style={{ marginTop: 14 }}>
+      <FiAlertTriangle />
+      <span>
+        {zeroError
+          ? 'The matched sample currently reports zero precipitation error. Your Supabase archive query also showed no positive precipitation values in the archived forecast records. This is consistent with a dry evaluation period; it does not test whether the model predicts rainfall correctly during rain events.'
+          : 'Interpret precipitation scores alongside the number and range of matched samples. A period with no rainfall events cannot establish performance during rainy conditions.'}
+      </span>
+    </div>
+  </section>;
+}
 
 function Metric({ label, value }: { label: string, value: string }) { return <div className="metric-row"><span>{label}</span><b>{value}</b></div>; }
 function Definition({ title, desc }: { title: string, desc: string }) { return <div className="definition"><b>{title}</b><p>{desc}</p></div>; }

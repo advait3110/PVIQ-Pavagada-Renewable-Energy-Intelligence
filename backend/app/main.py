@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -59,9 +60,9 @@ logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(
     title="Pavagada Renewable Intelligence API",
-    version="1.1.0",
+    version="1.2.0",
     description=(
-        "Real-data weather, solar resource, and PV model "
+        "Real-data weather, solar resource, PV estimation, and PV model "
         "endpoints for the Pavagada Solar Park case study."
     ),
 )
@@ -571,6 +572,104 @@ async def persist_weather_snapshot(weather: dict):
 
 
 # =========================================================
+# FORECAST ARCHIVE PERSISTENCE
+# =========================================================
+
+FORECAST_ARCHIVE_FIELDS = (
+    "temperature_2m",
+    "relative_humidity_2m",
+    "precipitation",
+    "cloud_cover",
+    "wind_speed_10m",
+    "wind_direction_10m",
+    "shortwave_radiation",
+    "direct_radiation",
+    "diffuse_radiation",
+    "direct_normal_irradiance",
+)
+
+
+async def persist_forecast_archive(forecast: dict):
+    """Store future hourly forecast values with their issue and valid times.
+
+    The issue time identifies when the forecast was retrieved. The valid time
+    identifies when each forecast value applies. Historical/reanalysis values
+    are not stored here and must not be described as ground-station observations.
+    """
+    if not SUPABASE_CONFIGURED:
+        return {"enabled": False, "saved": False, "count": 0}
+
+    hourly = forecast.get("hourly") or {}
+    times = hourly.get("time") or []
+    source = forecast.get("_source") or {}
+    issued_raw = source.get("retrieved_at")
+
+    if not times or not issued_raw:
+        return {
+            "enabled": True,
+            "saved": False,
+            "count": 0,
+            "message": "Forecast payload has no hourly times or retrieval timestamp.",
+        }
+
+    try:
+        issued_at = datetime.fromisoformat(issued_raw)
+        if issued_at.tzinfo is None:
+            issued_at = issued_at.replace(tzinfo=IST)
+    except (TypeError, ValueError):
+        raise ValueError("Forecast retrieval timestamp is invalid.")
+
+    rows = []
+    for index, raw_valid_time in enumerate(times):
+        try:
+            valid_at = datetime.fromisoformat(str(raw_valid_time))
+            if valid_at.tzinfo is None:
+                valid_at = valid_at.replace(tzinfo=IST)
+        except ValueError:
+            continue
+
+        lead_hours = (valid_at - issued_at).total_seconds() / 3600
+        # Do not archive past-hour values as forecasts.
+        if lead_hours < 0:
+            continue
+
+        values = {}
+        for field in FORECAST_ARCHIVE_FIELDS:
+            series = hourly.get(field) or []
+            value = series[index] if index < len(series) else None
+            values[field] = value
+
+        rows.append({
+            "site_name": SITE_NAME,
+            "forecast_issued_at": issued_at.isoformat(),
+            "valid_time": valid_at.isoformat(),
+            "lead_hours": round(lead_hours, 3),
+            "source_name": source.get("provider", "Open-Meteo Forecast API"),
+            "payload": values,
+        })
+
+    if not rows:
+        return {"enabled": True, "saved": False, "count": 0}
+
+    # PostgREST upsert is idempotent for the unique issue/valid-time pair.
+    await supabase_request(
+        "POST",
+        "forecast_archive",
+        params={"on_conflict": "site_name,forecast_issued_at,valid_time"},
+        json=rows,
+        prefer="resolution=merge-duplicates,return=minimal",
+    )
+
+    return {
+        "enabled": True,
+        "saved": True,
+        "count": len(rows),
+        "site_name": SITE_NAME,
+        "forecast_issued_at": issued_at.isoformat(),
+    }
+
+
+# =========================================================
 # SCHEDULED WEATHER INGESTION
 # =========================================================
 
@@ -582,12 +681,22 @@ async def scheduled_weather_ingestion():
 
             payload = await open_meteo_forecast()
 
-            result = await persist_weather_snapshot(payload)
+            try:
+                result = await persist_weather_snapshot(payload)
+                if result.get("saved"):
+                    logger.info("Weather snapshot saved to Supabase.")
+            except Exception:
+                logger.exception("Weather snapshot persistence failed.")
 
-            if result.get("saved"):
-                logger.info(
-                    "Weather snapshot saved to Supabase."
-                )
+            try:
+                archive_result = await persist_forecast_archive(payload)
+                if archive_result.get("saved"):
+                    logger.info(
+                        "Archived %s future forecast points to Supabase.",
+                        archive_result.get("count", 0),
+                    )
+            except Exception:
+                logger.exception("Forecast archive persistence failed.")
 
         except Exception:
 
@@ -714,6 +823,527 @@ async def history(
 
 
 # =========================================================
+# FORECAST ARCHIVE
+# =========================================================
+
+@app.get("/api/forecast-archive")
+async def get_forecast_archive(
+    days: int = Query(30, ge=1, le=90),
+    limit: int = Query(5000, ge=1, le=20000),
+):
+    if not SUPABASE_CONFIGURED:
+        return {
+            "enabled": False,
+            "records": [],
+            "message": "Supabase is not configured.",
+        }
+
+    cutoff = (datetime.now(IST) - timedelta(days=days)).isoformat()
+    params = {
+        "select": (
+            "site_name,forecast_issued_at,valid_time,lead_hours,"
+            "source_name,payload,created_at"
+        ),
+        "site_name": f"eq.{SITE_NAME}",
+        "forecast_issued_at": f"gte.{cutoff}",
+        "order": "forecast_issued_at.desc,valid_time.asc",
+        "limit": str(limit),
+    }
+
+    try:
+        records = await supabase_request(
+            "GET",
+            "forecast_archive",
+            params=params,
+        )
+        return {
+            "enabled": True,
+            "days": days,
+            "count": len(records or []),
+            "records": records or [],
+            "comparison_reference": (
+                "Forecast archive values are model forecasts. "
+                "They are not actual plant output or ground-station observations."
+            ),
+        }
+    except Exception as exc:
+        logger.exception("Forecast archive retrieval failed.")
+        raise HTTPException(
+            502,
+            detail=f"Forecast archive unavailable: {exc}",
+        )
+
+
+# =========================================================
+# FORECAST ACCURACY: FORECAST VS HISTORICAL REANALYSIS
+# =========================================================
+
+ACCURACY_VARIABLES = {
+    "temperature_2m": {"label": "Temperature", "unit": "°C"},
+    "relative_humidity_2m": {"label": "Relative humidity", "unit": "%"},
+    "precipitation": {"label": "Precipitation", "unit": "mm"},
+    "cloud_cover": {"label": "Cloud cover", "unit": "%"},
+    "wind_speed_10m": {"label": "Wind speed", "unit": "km/h"},
+    "shortwave_radiation": {"label": "Shortwave radiation", "unit": "W/m²"},
+}
+
+
+def _hour_key(value: datetime) -> str:
+    return value.astimezone(IST).strftime("%Y-%m-%dT%H:%M")
+
+
+def _accuracy_metrics(pairs: list[tuple[float, float]]) -> dict:
+    if not pairs:
+        return {"samples": 0, "mae": None, "rmse": None, "bias": None}
+    errors = [forecast - reference for forecast, reference in pairs]
+    absolute = [abs(error) for error in errors]
+    return {
+        "samples": len(pairs),
+        "mae": round(sum(absolute) / len(absolute), 4),
+        "rmse": round((sum(error * error for error in errors) / len(errors)) ** 0.5, 4),
+        "bias": round(sum(errors) / len(errors), 4),
+    }
+
+
+@app.get("/api/forecast-accuracy")
+async def forecast_accuracy(
+    days: int = Query(30, ge=1, le=30),
+    min_lead_hours: float = Query(0, ge=0, le=168),
+):
+    """
+    Evaluate archived Open-Meteo forecasts against later Open-Meteo archive
+    reanalysis values at the same hourly valid timestamps.
+
+    This is a forecast-versus-reanalysis comparison, not ground-station
+    verification. Current-day timestamps are excluded because the archive
+    endpoint is queried only through the previous completed local day.
+    """
+    if not SUPABASE_CONFIGURED:
+        return {
+            "enabled": False,
+            "days": days,
+            "records": 0,
+            "matched_timestamps": 0,
+            "metrics": [],
+            "by_lead": [],
+            "message": "Supabase is not configured.",
+        }
+
+    now = datetime.now(IST)
+    # Open-Meteo's historical archive is not necessarily complete through
+    # yesterday. Use a conservative five-day availability buffer.
+    latest_archive_date = now.date() - timedelta(days=5)
+    archive_end_exclusive = datetime.combine(
+        latest_archive_date + timedelta(days=1),
+        datetime.min.time(),
+        tzinfo=IST,
+    )
+    issue_cutoff = (now - timedelta(days=days)).isoformat()
+
+    query = {
+        "select": "forecast_issued_at,valid_time,lead_hours,payload",
+        "site_name": f"eq.{SITE_NAME}",
+        "forecast_issued_at": f"gte.{issue_cutoff}",
+        "valid_time": f"lt.{archive_end_exclusive.isoformat()}",
+        "lead_hours": f"gte.{min_lead_hours}",
+        "order": "forecast_issued_at.desc",
+        "limit": "20000",
+    }
+
+    try:
+        archived = await supabase_request(
+            "GET",
+            "forecast_archive",
+            params=query,
+        )
+        archived = archived or []
+        if not archived:
+            return {
+                "enabled": True,
+                "days": days,
+                "records": 0,
+                "matched_timestamps": 0,
+                "metrics": [],
+                "by_lead": [],
+                "message": (
+                    "No completed forecast timestamps are available yet. "
+                    "Allow the archive to accumulate and valid times to pass."
+                ),
+                "comparison": "Open-Meteo forecast versus Open-Meteo historical reanalysis",
+                "verification_note": "Reanalysis is not a ground-station observation.",
+            }
+
+        # Normalize forecast valid timestamps to IST and determine the
+        # completed local-date range needed from the archive API.
+        keyed_rows = []
+        for row in archived:
+            try:
+                valid = datetime.fromisoformat(str(row["valid_time"]))
+                if valid.tzinfo is None:
+                    valid = valid.replace(tzinfo=IST)
+                valid = valid.astimezone(IST)
+                if valid.date() >= now.date():
+                    continue
+                keyed_rows.append((row, valid, _hour_key(valid)))
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        if not keyed_rows:
+            return {
+                "enabled": True,
+                "days": days,
+                "records": len(archived),
+                "matched_timestamps": 0,
+                "metrics": [],
+                "by_lead": [],
+                "message": "Archived forecasts exist, but none have completed valid dates yet.",
+                "comparison": "Open-Meteo forecast versus Open-Meteo historical reanalysis",
+                "verification_note": "Reanalysis is not a ground-station observation.",
+            }
+
+        start_date = min(item[1].date() for item in keyed_rows)
+        end_date = min(
+            max(item[1].date() for item in keyed_rows),
+            latest_archive_date,
+        )
+        if end_date < start_date:
+            return {
+                "enabled": True,
+                "days": days,
+                "records": len(archived),
+                "matched_timestamps": 0,
+                "metrics": [],
+                "by_lead": [],
+                "message": (
+                    "Forecasts have not yet matured into the historical archive's "
+                    "available date range. Try again after more days have passed."
+                ),
+                "comparison": "Open-Meteo forecast versus Open-Meteo historical reanalysis",
+                "verification_note": "Reanalysis is not a ground-station observation.",
+            }
+
+        params = {
+            "latitude": LAT,
+            "longitude": LON,
+            "timezone": "Asia/Kolkata",
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "hourly": ",".join(ACCURACY_VARIABLES.keys()),
+        }
+        reference_data = await fetch_json(
+            "https://archive-api.open-meteo.com/v1/archive",
+            params,
+            timeout=45,
+        )
+        reference_hourly = reference_data.get("hourly") or {}
+        reference_times = reference_hourly.get("time") or []
+        reference_by_time = {}
+        for index, raw_time in enumerate(reference_times):
+            # Open-Meteo returns local ISO timestamps because timezone is set.
+            try:
+                local_time = datetime.fromisoformat(str(raw_time))
+                if local_time.tzinfo is None:
+                    local_time = local_time.replace(tzinfo=IST)
+                reference_by_time[_hour_key(local_time)] = {
+                    field: (reference_hourly.get(field) or [])[index]
+                    if index < len(reference_hourly.get(field) or []) else None
+                    for field in ACCURACY_VARIABLES
+                }
+            except ValueError:
+                continue
+
+        pairs_by_variable = {field: [] for field in ACCURACY_VARIABLES}
+        pairs_by_lead = {
+            "0–24 h": {field: [] for field in ACCURACY_VARIABLES},
+            "24–72 h": {field: [] for field in ACCURACY_VARIABLES},
+            "72+ h": {field: [] for field in ACCURACY_VARIABLES},
+        }
+        matched_times = set()
+
+        for row, valid, key in keyed_rows:
+            reference = reference_by_time.get(key)
+            if reference is None:
+                continue
+            payload = row.get("payload") or {}
+            try:
+                lead = float(row.get("lead_hours", 0))
+            except (TypeError, ValueError):
+                lead = 0
+            bucket = "0–24 h" if lead < 24 else "24–72 h" if lead < 72 else "72+ h"
+
+            for field in ACCURACY_VARIABLES:
+                forecast_value = payload.get(field)
+                reference_value = reference.get(field)
+                try:
+                    forecast_number = float(forecast_value)
+                    reference_number = float(reference_value)
+                    if not (
+                        forecast_number == forecast_number
+                        and reference_number == reference_number
+                    ):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                pair = (forecast_number, reference_number)
+                pairs_by_variable[field].append(pair)
+                pairs_by_lead[bucket][field].append(pair)
+            matched_times.add(key)
+
+        metrics = []
+        for field, metadata in ACCURACY_VARIABLES.items():
+            result = _accuracy_metrics(pairs_by_variable[field])
+            metrics.append({
+                "variable": field,
+                "label": metadata["label"],
+                "unit": metadata["unit"],
+                **result,
+            })
+
+        by_lead = []
+        for bucket, variable_pairs in pairs_by_lead.items():
+            for field, metadata in ACCURACY_VARIABLES.items():
+                result = _accuracy_metrics(variable_pairs[field])
+                by_lead.append({
+                    "lead_bucket": bucket,
+                    "variable": field,
+                    "label": metadata["label"],
+                    "unit": metadata["unit"],
+                    **result,
+                })
+
+        # Diagnose precipitation pairs so a zero-error result is not
+        # mistaken for broad forecast skill when both datasets are dry.
+        precipitation_pairs = pairs_by_variable["precipitation"]
+        zero_tolerance = 1e-9
+        forecast_precipitation = [pair[0] for pair in precipitation_pairs]
+        reference_precipitation = [pair[1] for pair in precipitation_pairs]
+
+        forecast_zero_count = sum(
+            abs(value) <= zero_tolerance for value in forecast_precipitation
+        )
+        reference_zero_count = sum(
+            abs(value) <= zero_tolerance for value in reference_precipitation
+        )
+        forecast_positive_count = sum(
+            value > zero_tolerance for value in forecast_precipitation
+        )
+        reference_positive_count = sum(
+            value > zero_tolerance for value in reference_precipitation
+        )
+        both_zero_count = sum(
+            abs(forecast_value) <= zero_tolerance
+            and abs(reference_value) <= zero_tolerance
+            for forecast_value, reference_value in precipitation_pairs
+        )
+        forecast_zero_reference_positive_count = sum(
+            abs(forecast_value) <= zero_tolerance
+            and reference_value > zero_tolerance
+            for forecast_value, reference_value in precipitation_pairs
+        )
+        forecast_positive_reference_zero_count = sum(
+            forecast_value > zero_tolerance
+            and abs(reference_value) <= zero_tolerance
+            for forecast_value, reference_value in precipitation_pairs
+        )
+
+        precipitation_diagnostic = {
+            "samples": len(precipitation_pairs),
+            "zero_tolerance_mm": zero_tolerance,
+            "forecast": {
+                "zero_count": forecast_zero_count,
+                "positive_count": forecast_positive_count,
+                "minimum_mm": round(min(forecast_precipitation), 4) if forecast_precipitation else None,
+                "maximum_mm": round(max(forecast_precipitation), 4) if forecast_precipitation else None,
+            },
+            "reanalysis": {
+                "zero_count": reference_zero_count,
+                "positive_count": reference_positive_count,
+                "minimum_mm": round(min(reference_precipitation), 4) if reference_precipitation else None,
+                "maximum_mm": round(max(reference_precipitation), 4) if reference_precipitation else None,
+            },
+            "both_zero_count": both_zero_count,
+            "forecast_zero_reanalysis_positive_count": forecast_zero_reference_positive_count,
+            "forecast_positive_reanalysis_zero_count": forecast_positive_reference_zero_count,
+            "interpretation": (
+                "All matched precipitation pairs are zero in both datasets; "
+                "the zero error describes this dry matched sample only."
+                if precipitation_pairs and both_zero_count == len(precipitation_pairs)
+                else (
+                    "At least one matched precipitation value is positive; "
+                    "interpret the error using the paired counts and ranges."
+                    if precipitation_pairs
+                    else "No valid matched precipitation pairs were available."
+                )
+            ),
+        }
+
+        return {
+            "enabled": True,
+            "days": days,
+            "records": len(archived),
+            "matched_timestamps": len(matched_times),
+            "matched_forecast_values": sum(item["samples"] for item in metrics),
+            "metrics": metrics,
+            "by_lead": by_lead,
+            "precipitation_diagnostic": precipitation_diagnostic,
+            "comparison": "Open-Meteo Forecast API versus Open-Meteo Historical Weather API reanalysis",
+            "reference_period": {
+                "start": start_date.isoformat(),
+                "end": end_date.isoformat(),
+            },
+            "verification_note": (
+                "These metrics measure forecast agreement with later reanalysis. "
+                "They are not verified against ground-station observations or plant telemetry."
+            ),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Forecast accuracy evaluation failed.")
+        raise HTTPException(
+            502,
+            detail=f"Forecast accuracy evaluation unavailable: {exc}",
+        )
+
+
+
+# =========================================================
+# SHORT-TERM SOLAR GENERATION ESTIMATION
+# =========================================================
+
+
+def estimate_solar_generation(
+    forecast: dict,
+    system_capacity_mw: float,
+    performance_ratio: float,
+    temperature_coefficient: float,
+    noct_c: float,
+):
+    """Estimate hourly AC-equivalent output from forecast GHI and air temperature.
+
+    This is a transparent screening model, not a plant digital twin. Open-Meteo
+    shortwave_radiation is used as horizontal irradiance (W/m²). The simple
+    temperature correction uses an assumed NOCT and module power coefficient.
+    Each hourly energy value assumes the hourly radiation value represents the
+    average irradiance over that one-hour interval.
+    """
+    hourly = forecast.get("hourly") or {}
+    times = hourly.get("time") or []
+    ghi_values = hourly.get("shortwave_radiation") or []
+    temperature_values = hourly.get("temperature_2m") or []
+
+    if not times or not ghi_values or not temperature_values:
+        raise ValueError("Open-Meteo forecast is missing hourly radiation or temperature values.")
+
+    rows = []
+    daily = {}
+    for index, raw_time in enumerate(times):
+        if index >= len(ghi_values) or index >= len(temperature_values):
+            continue
+        ghi = ghi_values[index]
+        ambient = temperature_values[index]
+        if ghi is None or ambient is None:
+            continue
+        ghi = max(0.0, float(ghi))
+        ambient = float(ambient)
+
+        # NOCT cell-temperature approximation and linear module temperature derate.
+        cell_temp = ambient + ((noct_c - 20.0) / 800.0) * ghi
+        temperature_factor = max(0.0, 1.0 + temperature_coefficient * (cell_temp - 25.0))
+        dc_equivalent_mw = system_capacity_mw * (ghi / 1000.0)
+        estimated_power_mw = min(
+            system_capacity_mw,
+            max(0.0, dc_equivalent_mw * performance_ratio * temperature_factor),
+        )
+        estimated_energy_mwh = estimated_power_mw  # one-hour interval
+        day_key = str(raw_time)[:10]
+        item = {
+            "time": raw_time,
+            "ghi_w_m2": round(ghi, 2),
+            "ambient_temperature_c": round(ambient, 2),
+            "estimated_cell_temperature_c": round(cell_temp, 2),
+            "estimated_power_mw": round(estimated_power_mw, 3),
+            "estimated_energy_mwh": round(estimated_energy_mwh, 3),
+        }
+        rows.append(item)
+        aggregate = daily.setdefault(day_key, {
+            "date": day_key,
+            "estimated_energy_mwh": 0.0,
+            "peak_power_mw": 0.0,
+            "ghi_sum_w_m2": 0.0,
+            "daylight_hours": 0,
+            "hours": 0,
+        })
+        aggregate["estimated_energy_mwh"] += estimated_energy_mwh
+        aggregate["peak_power_mw"] = max(aggregate["peak_power_mw"], estimated_power_mw)
+        aggregate["ghi_sum_w_m2"] += ghi
+        aggregate["daylight_hours"] += 1 if ghi > 20 else 0
+        aggregate["hours"] += 1
+
+    daily_rows = []
+    for aggregate in daily.values():
+        hours = aggregate.pop("hours")
+        ghi_sum = aggregate.pop("ghi_sum_w_m2")
+        aggregate["estimated_energy_mwh"] = round(aggregate["estimated_energy_mwh"], 3)
+        aggregate["peak_power_mw"] = round(aggregate["peak_power_mw"], 3)
+        aggregate["mean_hourly_ghi_w_m2"] = round(ghi_sum / hours, 2) if hours else 0.0
+        daily_rows.append(aggregate)
+
+    return {
+        "site": site_info(),
+        "source": "Open-Meteo Forecast API",
+        "retrieved_at": forecast.get("_source", {}).get("retrieved_at"),
+        "forecast_kind": "weather-model forecast",
+        "model": "Simplified irradiance + temperature-derate PV estimate",
+        "system": {
+            "capacity_mw": system_capacity_mw,
+            "performance_ratio": performance_ratio,
+            "temperature_coefficient_per_c": temperature_coefficient,
+            "nominal_operating_cell_temperature_c": noct_c,
+        },
+        "assumptions": [
+            "Open-Meteo shortwave_radiation is treated as global horizontal irradiance (GHI).",
+            "Hourly irradiance is treated as the average over its one-hour interval.",
+            "A simplified NOCT cell-temperature approximation is used.",
+            "Performance ratio represents aggregate optical, electrical, inverter and balance-of-system losses.",
+            "No plant-specific inverter, module, soiling, availability or SCADA measurements are connected.",
+        ],
+        "hourly": rows,
+        "daily": daily_rows,
+        "totals": {
+            "forecast_energy_mwh": round(sum(row["estimated_energy_mwh"] for row in rows), 3),
+            "peak_power_mw": round(max((row["estimated_power_mw"] for row in rows), default=0.0), 3),
+            "forecast_hours": len(rows),
+        },
+        "data_label": "Weather-forecast-driven PV generation estimate — NOT actual generation or a verified plant forecast",
+    }
+
+
+@app.get("/api/solar-generation-estimate")
+async def solar_generation_estimate(
+    system_capacity_mw: float = Query(SITE_CAPACITY_MW, gt=0, le=100000),
+    performance_ratio: float = Query(0.90, ge=0.50, le=1.00),
+    temperature_coefficient: float = Query(-0.004, ge=-0.01, le=0.0),
+    noct_c: float = Query(45.0, ge=30.0, le=60.0),
+):
+    try:
+        forecast = await open_meteo_forecast()
+        return estimate_solar_generation(
+            forecast,
+            system_capacity_mw,
+            performance_ratio,
+            temperature_coefficient,
+            noct_c,
+        )
+    except Exception as exc:
+        logger.exception("Solar generation estimation failed.")
+        raise HTTPException(
+            502,
+            detail=f"Solar generation estimate unavailable: {exc}",
+        )
+
+
+# =========================================================
 # PVGIS
 # =========================================================
 
@@ -812,6 +1442,54 @@ async def sources():
             },
 
             {
+                "id": "forecast-archive",
+                "name": "PVIQ Forecast Archive",
+                "category": "Forecast persistence",
+                "endpoint": "/api/forecast-archive",
+                "status": "configured" if SUPABASE_CONFIGURED else "optional",
+                "auth": "Server-side Supabase secret key",
+                "update_frequency": f"Every {SNAPSHOT_INTERVAL_MINUTES} minutes",
+                "data_type": "Timestamped forecast runs",
+                "description": (
+                    "Stores future hourly forecast values with forecast issue "
+                    "time and valid time for later forecast-versus-reanalysis "
+                    "evaluation. Not ground-station observations."
+                ),
+            },
+
+            {
+                "id": "forecast-accuracy",
+                "name": "Forecast Accuracy Evaluation",
+                "category": "Forecast analytics",
+                "endpoint": "/api/forecast-accuracy",
+                "status": "configured" if SUPABASE_CONFIGURED else "optional",
+                "auth": "Server-side Supabase secret key",
+                "update_frequency": "On dashboard request",
+                "data_type": "Forecast versus historical reanalysis comparison",
+                "description": (
+                    "Calculates MAE, RMSE and mean bias for matching hourly "
+                    "forecast and later reanalysis values. Not station-verified."
+                ),
+            },
+
+            {
+                "id": "solar-generation-estimate",
+                "name": "Solar Generation Estimation",
+                "category": "Forecast analytics",
+                "endpoint": "/api/solar-generation-estimate",
+                "status": "ready",
+                "auth": "No API key required beyond Open-Meteo public endpoint",
+                "update_frequency": "On dashboard request · Open-Meteo forecast cache",
+                "data_type": "Weather-forecast-driven PV estimate",
+                "description": (
+                    "Calculates a transparent simplified hourly PV estimate "
+                    "from forecast shortwave radiation, ambient temperature, "
+                    "configured system capacity and explicit performance assumptions. "
+                    "Not actual plant generation or a SCADA forecast."
+                ),
+            },
+
+            {
                 "id": "pvgis",
                 "name": "PVGIS / European Commission JRC",
                 "category": "PV modeling",
@@ -848,17 +1526,16 @@ async def sources():
                 "id": "cea",
                 "name": "Central Electricity Authority",
                 "category": "Actual generation reference",
-                "endpoint": (
-                    "Public reports (manual/source link integration pending)"
-                ),
-                "status": "not connected",
-                "auth": "Public reporting sources",
-                "update_frequency": "Depends on report publication",
-                "data_type": "Actual generation where published",
+                "endpoint": "CSV upload via /api/actual-generation/import",
+                "status": "reference",
+                "auth": "User supplies a downloaded CSV",
+                "update_frequency": "On-demand CSV import",
+                "data_type": "User-imported published generation values",
                 "description": (
-                    "Actual plant-level production will be included "
-                    "only after a reliable source and record format "
-                    "are validated."
+                    "CEA is a possible source for published generation data. "
+                    "PVIQ imports only the rows supplied in the user's CSV; "
+                    "it does not fetch or parse CEA PDFs automatically. "
+                    "The source row and aggregation level must be checked before import."
                 ),
             },
 
@@ -960,7 +1637,7 @@ class GenerationImportIn(BaseModel):
 
 
 # =========================================================
-# GET ACTUAL GENERATION
+# GENERATION IMPORT IS CSV-BASED; SOURCE METADATA IS PROVIDED BY THE CLIENT.\n\n\n# GET ACTUAL GENERATION
 # =========================================================
 
 @app.get("/api/actual-generation")
@@ -1012,6 +1689,51 @@ async def get_actual_generation(
             502,
             detail=f"Actual generation records unavailable: {exc}",
         )
+
+
+@app.delete("/api/actual-generation")
+async def delete_actual_generation(
+    generation_date: date = Query(...),
+    source_name: str = Query(..., min_length=1, max_length=200),
+):
+    """Delete exactly one source-specific generation record for this site."""
+    if not SUPABASE_CONFIGURED:
+        raise HTTPException(
+            status_code=503,
+            detail="Supabase is not configured; cloud deletion is unavailable.",
+        )
+
+    try:
+        deleted = await supabase_request(
+            "DELETE",
+            "actual_generation_records",
+            params={
+                "site_name": f"eq.{SITE_NAME}",
+                "generation_date": f"eq.{generation_date.isoformat()}",
+                "source_name": f"eq.{source_name}",
+                "select": "id,generation_date,source_name",
+            },
+            prefer="return=representation",
+        )
+        if not deleted:
+            raise HTTPException(
+                status_code=404,
+                detail="No matching generation record was found to delete.",
+            )
+        return {
+            "deleted": True,
+            "count": len(deleted),
+            "generation_date": generation_date.isoformat(),
+            "source_name": source_name,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Actual generation deletion failed.")
+        raise HTTPException(
+            502,
+            detail=f"Could not delete generation record from Supabase: {exc}",
+        ) from exc
 
 
 # =========================================================
@@ -1087,6 +1809,229 @@ async def import_actual_generation(
             502,
             detail=f"Supabase generation import failed: {exc}",
         )
+
+
+
+# =========================================================
+# CEA OFFICIAL DAILY REPORT IMPORT
+# =========================================================
+
+CEA_REPORT_BASE_URL = (
+    "https://gen-re.cea.gov.in/public/uploads/dailyReport/pdf/"
+)
+CEA_SOURCE_NAME = "Central Electricity Authority - Daily Renewable Generation Report"
+
+
+def _extract_pavagada_cea_row(pdf_bytes: bytes, report_date: date) -> dict:
+    """Extract Pavagada generation using the verified standalone extractor logic.
+
+    The parser anchors on the Pavagada station marker, then reads the
+    park-capacity row that follows it. It never substitutes state or station
+    generation totals.
+    """
+    try:
+        import pymupdf
+    except ImportError as exc:
+        raise RuntimeError(
+            "PDF extraction requires PyMuPDF. Install it in the backend "
+            "environment with: pip install pymupdf"
+        ) from exc
+
+    try:
+        if not pdf_bytes.startswith(b"%PDF"):
+            raise ValueError("Downloaded content is not a PDF.")
+
+        document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            text = "\n".join(page.get_text() for page in document)
+        finally:
+            document.close()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(
+            f"The downloaded CEA document could not be read as a PDF: {exc}"
+        ) from exc
+
+    # Exact anchor used by extract_cea_report.py, successfully run by the user.
+    marker = "PVG_SPRING SOLAR INDIA"
+    marker_position = text.upper().find(marker)
+
+    if marker_position == -1:
+        raise ValueError(
+            "Pavagada station entries were not found in the CEA report."
+        )
+
+    search_text = text[marker_position:]
+
+    # In this report layout, the aggregate capacity is followed by daily and
+    # month-to-date generation. This matches the tested standalone extractor.
+    aggregate_pattern = re.compile(
+        r"2050\.00\s+"
+        r"(\d+\.\d+)\s+"
+        r"(\d+\.\d+)"
+    )
+    match = aggregate_pattern.search(search_text)
+
+    if not match:
+        raise ValueError(
+            "The Pavagada 2,050 MW aggregate capacity row could not be "
+            "verified after the Pavagada station entries. No station or "
+            "state total was substituted."
+        )
+
+    daily_generation_mu = float(match.group(1))
+    cumulative_generation_mu = float(match.group(2))
+
+    if daily_generation_mu <= 0 or cumulative_generation_mu < 0:
+        raise ValueError("The extracted Pavagada generation values are invalid.")
+
+    extracted_capacity_mw = 2050.0
+    if abs(extracted_capacity_mw - SITE_CAPACITY_MW) > 1.0:
+        raise ValueError(
+            f"CEA capacity {extracted_capacity_mw:.2f} MW does not match "
+            f"configured site capacity {SITE_CAPACITY_MW:.2f} MW."
+        )
+
+    generation_mwh = daily_generation_mu * 1000.0
+    maximum_daily_mwh = SITE_CAPACITY_MW * 24.0 * 1.05
+    if generation_mwh > maximum_daily_mwh:
+        raise ValueError(
+            f"Extracted daily generation {generation_mwh:,.2f} MWh exceeds "
+            f"the physical daily capacity check of {maximum_daily_mwh:,.2f} MWh."
+        )
+
+    report_url = f"{CEA_REPORT_BASE_URL}Report-{report_date.isoformat()}.pdf"
+    return {
+        "generation_date": report_date.isoformat(),
+        "generation_mwh": round(generation_mwh, 3),
+        "original_value": daily_generation_mu,
+        "original_unit": "MU",
+        "source_name": CEA_SOURCE_NAME,
+        "source_url": report_url,
+    }
+
+
+async def _fetch_cea_record(report_date: date) -> dict:
+    report_url = f"{CEA_REPORT_BASE_URL}Report-{report_date.isoformat()}.pdf"
+    try:
+        async with httpx.AsyncClient(
+            timeout=45,
+            follow_redirects=True,
+            headers={"User-Agent": "PVIQ-Pavagada-Renewable-Intelligence/1.0"},
+        ) as client:
+            response = await client.get(report_url)
+            if response.status_code == 404:
+                raise ValueError(
+                    f"No CEA daily report was found on the publication server for {report_date.isoformat()}."
+                )
+            response.raise_for_status()
+            content_type = response.headers.get("content-type", "").lower()
+            if "pdf" not in content_type and not response.content.startswith(b"%PDF"):
+                raise ValueError("The CEA publication URL did not return a PDF document.")
+            return _extract_pavagada_cea_row(response.content, report_date)
+    except httpx.HTTPStatusError as exc:
+        raise ValueError(
+            f"CEA publication server returned HTTP {exc.response.status_code} "
+            f"for {report_date.isoformat()}."
+        ) from exc
+    except httpx.RequestError as exc:
+        raise ValueError(f"Could not reach the CEA publication server: {exc}") from exc
+
+
+async def _save_cea_records(records: list[dict]) -> bool:
+    if not records:
+        return False
+    if not SUPABASE_CONFIGURED:
+        return False
+    rows = [
+        {
+            "site_name": SITE_NAME,
+            **record,
+        }
+        for record in records
+    ]
+    await supabase_request(
+        "POST",
+        "actual_generation_records",
+        params={"on_conflict": "site_name,generation_date,source_name"},
+        json=rows,
+        prefer="resolution=merge-duplicates,return=minimal",
+    )
+    return True
+
+
+@app.post("/api/actual-generation/cea")
+async def import_cea_generation(report_date: date = Query(...)):
+    """Fetch and import one verified Pavagada aggregate record from CEA."""
+    try:
+        record = await _fetch_cea_record(report_date)
+        stored = await _save_cea_records([record])
+        return {
+            "success": True,
+            "stored": stored,
+            "record": record,
+            "message": (
+                "Verified CEA Pavagada aggregate record imported"
+                + (" and saved to Supabase." if stored else "; Supabase is not configured.")
+            ),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("CEA daily generation import failed.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"CEA generation import failed: {exc}",
+        ) from exc
+
+
+@app.post("/api/actual-generation/cea-range")
+async def import_cea_generation_range(
+    start_date: date = Query(...),
+    end_date: date = Query(...),
+):
+    """Fetch up to 31 reports; skip missing or unverified daily rows."""
+    if end_date < start_date:
+        raise HTTPException(status_code=422, detail="End date must be on or after start date.")
+    span = (end_date - start_date).days + 1
+    if span > 31:
+        raise HTTPException(status_code=422, detail="Choose a maximum range of 31 days per batch.")
+
+    imported: list[dict] = []
+    skipped: list[dict] = []
+    current = start_date
+    while current <= end_date:
+        try:
+            imported.append(await _fetch_cea_record(current))
+        except (ValueError, RuntimeError) as exc:
+            skipped.append({"date": current.isoformat(), "reason": str(exc)})
+        current += timedelta(days=1)
+
+    try:
+        stored = await _save_cea_records(imported)
+    except Exception as exc:
+        logger.exception("CEA date-range persistence failed.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Verified CEA records were extracted, but Supabase persistence failed: {exc}",
+        ) from exc
+
+    return {
+        "success": True,
+        "enabled": SUPABASE_CONFIGURED,
+        "stored": stored,
+        "imported_count": len(imported),
+        "skipped_count": len(skipped),
+        "records": imported,
+        "skipped": skipped,
+        "message": (
+            f"{len(imported)} verified CEA record(s) imported; "
+            f"{len(skipped)} date(s) skipped."
+        ),
+    }
 
 
 # =========================================================

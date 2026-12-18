@@ -288,3 +288,275 @@ html,body,#root { min-height:100%; margin:0; }body { background:var(--bg)!import
 .snapshot-history-row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 0; border-bottom:1px solid var(--border); font-size:9px; color:var(--muted); }
 .snapshot-history-row b { color:var(--text); font-weight:500; }
 .snapshot-history-empty { border:1px dashed var(--border); border-radius:7px; padding:14px; color:var(--muted); font-size:10px; line-height:1.5; }
+
+/* ==========================================
+   PVIQ — CEA GENERATOR LAYOUT (FINAL)
+   Applies only to the generation form containing
+   the CEA Generate action.
+   ========================================== */
+
+.generation-form:has(.generation-action) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 228px;
+  align-items: end;
+  gap: 16px;
+  width: 100%;
+}
+
+.generation-form:has(.generation-action) > label {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.generation-form:has(.generation-action) > label input[type="date"] {
+  display: block;
+  width: 100%;
+  height: 56px;
+  min-height: 56px;
+  max-height: 56px;
+  box-sizing: border-box;
+  margin: 0;
+}
+
+.generation-form:has(.generation-action) .generation-action {
+  display: flex;
+  align-self: end;
+  align-items: flex-end;
+  justify-content: stretch;
+  width: 100%;
+  height: 56px;
+  min-height: 56px;
+  margin: 0;
+  padding: 0;
+}
+
+.generation-form:has(.generation-action) .generation-action .button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 56px;
+  min-height: 56px;
+  max-height: 56px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 16px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+@media (max-width: 680px) {
+  .generation-form:has(.generation-action) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .generation-form:has(.generation-action) .generation-action {
+    width: 100%;
+  }
+}
+
+
+/* ==========================================
+   PVIQ — HISTORICAL GENERATION ANALYTICS
+   ========================================== */
+
+.generation-filter-panel {
+  margin-bottom: 17px;
+}
+
+.generation-filter-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 15px;
+}
+
+.generation-filter-heading h3,
+.generation-coverage-top h3 {
+  margin: 0;
+  color: var(--text);
+  font: 600 14px 'Space Grotesk', sans-serif;
+}
+
+.generation-filter-heading p,
+.generation-coverage-top p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.generation-filter-heading label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.generation-period-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.generation-period-button {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel2);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  transition: .15s;
+}
+
+.generation-period-button:hover {
+  color: var(--text);
+  border-color: rgba(24,201,139,.4);
+}
+
+.generation-period-button.active {
+  color: #18c98b;
+  background: rgba(24,201,139,.1);
+  border-color: rgba(24,201,139,.35);
+}
+
+.generation-coverage-panel {
+  margin-bottom: 17px;
+}
+
+.generation-coverage-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 13px;
+}
+
+.generation-coverage-top > b {
+  color: #18c98b;
+  font: 600 20px 'Space Grotesk', sans-serif;
+  white-space: nowrap;
+}
+
+.generation-coverage-track {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--panel2);
+  border: 1px solid var(--border);
+}
+
+.generation-coverage-track > div {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #18b985, #55d9ad);
+  transition: width .25s ease;
+}
+
+.generation-coverage-foot {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 9px;
+  color: var(--muted2);
+  font-size: 9px;
+}
+
+.generation-analytics-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.monthly-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  min-height: 215px;
+  justify-content: center;
+  padding: 9px 0;
+}
+
+.monthly-bar-row {
+  display: grid;
+  grid-template-columns: 65px minmax(30px, 1fr) 95px;
+  align-items: center;
+  gap: 10px;
+}
+
+.monthly-bar-label {
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.monthly-bar-track {
+  height: 10px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--panel2);
+}
+
+.monthly-bar-fill {
+  height: 100%;
+  min-width: 2px;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #18b985, #55d9ad);
+}
+
+.monthly-bar-row > b {
+  color: var(--text);
+  font-size: 9px;
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.generation-analytics-grid .span-2 {
+  grid-column: span 2;
+}
+
+@media (max-width: 680px) {
+  .generation-filter-heading {
+    flex-direction: column;
+  }
+
+  .generation-filter-heading label {
+    width: 100%;
+  }
+
+  .generation-period-options {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .generation-period-button {
+    width: 100%;
+  }
+
+  .generation-analytics-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .generation-analytics-grid .span-2 {
+    grid-column: auto;
+  }
+
+  .monthly-bar-row {
+    grid-template-columns: 55px minmax(25px, 1fr) 82px;
+    gap: 7px;
+  }
+
+  .monthly-bar-row > b {
+    font-size: 8px;
+  }
+
+  .generation-coverage-foot {
+    flex-direction: column;
+  }
+}
